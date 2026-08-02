@@ -12,9 +12,9 @@ type Subcategory = {
 export default async function ReviewPage({
   searchParams,
 }: {
-  searchParams: Promise<{ upload?: string }>
+  searchParams: Promise<{ upload?: string; uploads?: string }>
 }) {
-  const { upload: uploadId } = await searchParams
+  const { upload: uploadId, uploads: uploadsParam } = await searchParams
 
   const supabase = await createClient()
   const {
@@ -22,8 +22,13 @@ export default async function ReviewPage({
   } = await supabase.auth.getUser()
   if (!user) redirect('/login')
 
-  let resolvedUploadId = uploadId
-  if (!resolvedUploadId) {
+  let resolvedUploadIds = uploadsParam
+    ? uploadsParam.split(',').filter(Boolean)
+    : uploadId
+      ? [uploadId]
+      : []
+
+  if (resolvedUploadIds.length === 0) {
     const { data: latest } = await supabase
       .from('uploads')
       .select('id')
@@ -31,10 +36,10 @@ export default async function ReviewPage({
       .order('created_at', { ascending: false })
       .limit(1)
       .single()
-    resolvedUploadId = latest?.id
+    if (latest) resolvedUploadIds = [latest.id]
   }
 
-  if (!resolvedUploadId) {
+  if (resolvedUploadIds.length === 0) {
     return (
       <div className="space-y-4">
         <h1 className="text-2xl font-semibold tracking-tight">Review Transactions</h1>
@@ -49,19 +54,19 @@ export default async function ReviewPage({
     )
   }
 
-  const [{ data: upload }, { data: transactions }, { data: subcategories }] = await Promise.all([
+  const [{ data: uploads }, { data: transactions }, { data: subcategories }] = await Promise.all([
     supabase
       .from('uploads')
       .select('id, filename, status, transactions_count, created_at')
-      .eq('id', resolvedUploadId)
+      .in('id', resolvedUploadIds)
       .eq('user_id', user.id)
-      .single(),
+      .order('created_at', { ascending: false }),
     supabase
       .from('transactions')
       .select(
-        'id, transaction_date, description, amount, subcategory_id, category_source, category_confidence, is_reviewed, is_internal_transfer, triage_type',
+        'id, transaction_date, description, amount, subcategory_id, category_source, category_confidence, is_reviewed, is_internal_transfer, triage_type, upload_id, income_type',
       )
-      .eq('upload_id', resolvedUploadId)
+      .in('upload_id', resolvedUploadIds)
       .eq('user_id', user.id)
       .order('transaction_date', { ascending: false }),
     supabase
@@ -72,7 +77,12 @@ export default async function ReviewPage({
       .order('sort_order'),
   ])
 
-  if (!upload) redirect('/upload')
+  if (!uploads || uploads.length === 0) redirect('/upload')
+
+  const summary =
+    uploads.length === 1
+      ? uploads[0].filename
+      : `${uploads.length} statements: ${uploads.map((u) => u.filename).join(', ')}`
 
   return (
     <div className="space-y-6">
@@ -80,7 +90,7 @@ export default async function ReviewPage({
         <div>
           <h1 className="text-2xl font-semibold tracking-tight">Review Transactions</h1>
           <p className="mt-1 text-sm text-muted-foreground">
-            {upload.filename} · {transactions?.length ?? 0} transactions
+            {summary} · {transactions?.length ?? 0} transactions
           </p>
         </div>
         <a
@@ -92,7 +102,7 @@ export default async function ReviewPage({
       </div>
 
       <ReviewTable
-        uploadId={resolvedUploadId}
+        uploadIds={resolvedUploadIds}
         transactions={transactions ?? []}
         subcategories={(subcategories ?? []) as unknown as Subcategory[]}
       />

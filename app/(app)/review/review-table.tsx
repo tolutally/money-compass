@@ -7,10 +7,13 @@ import { formatCAD } from '@/lib/utils/currency'
 import {
   approveTransaction,
   updateCategory,
+  updateIncomeType,
   bulkApprove,
   markInternalTransfer,
+  markTransferPair,
   deleteTransaction,
 } from './actions'
+import { findTransferPairSuggestions } from '@/lib/finance/transfer-matching'
 
 type Transaction = {
   id: string
@@ -23,7 +26,17 @@ type Transaction = {
   is_reviewed: boolean
   is_internal_transfer: boolean
   triage_type: string | null
+  upload_id: string | null
+  income_type: string | null
 }
+
+const INCOME_TYPE_OPTIONS: { value: string; label: string }[] = [
+  { value: 'salary', label: 'Salary / Pay' },
+  { value: 'unusual_inflow', label: 'Unusual inflow' },
+  { value: 'gift', label: 'Gift' },
+  { value: 'reimbursement', label: 'Reimbursement / Refund' },
+  { value: 'other', label: 'Other' },
+]
 
 type TriageType = 'expense' | 'income' | 'transfer' | 'cash_withdrawal' | 'refund' | 'fee' | 'unknown'
 
@@ -105,11 +118,11 @@ function formatDate(d: string) {
 }
 
 export function ReviewTable({
-  uploadId,
+  uploadIds,
   transactions: initial,
   subcategories,
 }: {
-  uploadId: string
+  uploadIds: string[]
   transactions: Transaction[]
   subcategories: Subcategory[]
 }) {
@@ -171,13 +184,39 @@ export function ReviewTable({
     })
   }
 
+  const handleIncomeTypeChange = (txId: string, incomeType: string) => {
+    const nextValue = incomeType || null
+    setTransactions((prev) =>
+      prev.map((t) => (t.id === txId ? { ...t, income_type: nextValue } : t)),
+    )
+    startTransition(async () => {
+      await updateIncomeType(txId, nextValue)
+    })
+  }
+
   const handleBulkApprove = () => {
     setBulkMessage(null)
     startTransition(async () => {
-      const result = await bulkApprove(uploadId)
+      const result = await bulkApprove(uploadIds)
       setBulkMessage(`Approved ${result.approved} transactions`)
     })
   }
+
+  const handleConfirmPair = (idA: string, idB: string) => {
+    setTransactions((prev) =>
+      prev.map((t) =>
+        t.id === idA || t.id === idB
+          ? { ...t, is_internal_transfer: true, triage_type: 'transfer' }
+          : t,
+      ),
+    )
+    startTransition(async () => {
+      await markTransferPair(idA, idB)
+    })
+  }
+
+  const transferSuggestions =
+    uploadIds.length > 1 ? findTransferPairSuggestions(transactions.filter((t) => !t.is_reviewed)) : []
 
   const pendingCount = transactions.filter(
     (t) =>
@@ -235,6 +274,35 @@ export function ReviewTable({
         <div><span className="text-muted-foreground">Reviewed: </span><span className="font-medium">{transactions.filter((t) => t.is_reviewed).length}</span></div>
         <div><span className="text-muted-foreground">Pending: </span><span className="font-medium">{transactions.filter((t) => !t.is_reviewed && (triageOf(t) === 'expense' || triageOf(t) === 'fee')).length}</span></div>
       </div>
+
+      {/* Suggested transfers across this batch's statements */}
+      {transferSuggestions.length > 0 && (
+        <div className="rounded-md border border-blue-200 bg-blue-50/40 p-3 space-y-2">
+          <p className="text-xs font-medium text-blue-700">
+            Suggested transfers ({transferSuggestions.length}) — looks like money moved between your own accounts
+          </p>
+          {transferSuggestions.map(({ outgoing, incoming, dayDiff }) => (
+            <div
+              key={outgoing.id}
+              className="flex items-center justify-between gap-3 text-xs bg-background rounded border px-2 py-1.5"
+            >
+              <span className="truncate flex-1">
+                {formatDate(outgoing.transaction_date)} {outgoing.description} → {formatDate(incoming.transaction_date)} {incoming.description}
+                {dayDiff > 0 ? ` (${Math.round(dayDiff)}d apart)` : ''}
+              </span>
+              <span className="tabular-nums font-medium shrink-0">{formatCAD(outgoing.amount)}</span>
+              <Button
+                size="sm"
+                variant="outline"
+                className="shrink-0"
+                onClick={() => handleConfirmPair(outgoing.id, incoming.id)}
+              >
+                Confirm both as transfer
+              </Button>
+            </div>
+          ))}
+        </div>
+      )}
 
       {/* Bulk approve */}
       <div className="flex items-center gap-3">
@@ -331,6 +399,17 @@ export function ReviewTable({
                               <option key={s.id} value={s.id}>{s.name}</option>
                             ))}
                           </optgroup>
+                        ))}
+                      </select>
+                    ) : tt === 'income' ? (
+                      <select
+                        value={t.income_type ?? ''}
+                        onChange={(e) => handleIncomeTypeChange(t.id, e.target.value)}
+                        className="w-full rounded border bg-background px-1.5 py-0.5 text-xs"
+                      >
+                        <option value="">— tag income —</option>
+                        {INCOME_TYPE_OPTIONS.map((opt) => (
+                          <option key={opt.value} value={opt.value}>{opt.label}</option>
                         ))}
                       </select>
                     ) : (

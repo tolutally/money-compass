@@ -40,6 +40,8 @@ function getFileType(mimeType: string, fileName: string): string {
   return ext || 'unknown'
 }
 
+type SupabaseServerClient = Awaited<ReturnType<typeof createClient>>
+
 export async function uploadStatement(formData: FormData): Promise<{ error: string } | void> {
   const supabase = await createClient()
   const {
@@ -47,16 +49,41 @@ export async function uploadStatement(formData: FormData): Promise<{ error: stri
   } = await supabase.auth.getUser()
   if (!user) return { error: 'Not authenticated' }
 
-  const file = formData.get('file') as File | null
-  if (!file || file.size === 0) return { error: 'No file selected' }
+  const files = formData.getAll('file').filter((f): f is File => f instanceof File && f.size > 0)
+  const statementTypes = formData.getAll('statement_type') as string[]
+  if (files.length === 0) return { error: 'No file selected' }
+
+  const uploadIds: string[] = []
+  const errors: string[] = []
+
+  // Sequential: keeps Claude API calls from one statement colliding with another,
+  // and later files can eventually reuse merchant_rules learned from earlier ones.
+  for (let i = 0; i < files.length; i++) {
+    const file = files[i]
+    const statementType = (statementTypes[i] ?? 'chequing') as StatementType
+    const result = await processStatement(supabase, user.id, file, statementType)
+    if ('error' in result) errors.push(`${file.name}: ${result.error}`)
+    else uploadIds.push(result.uploadId)
+  }
+
+  if (uploadIds.length === 0) return { error: errors.join('; ') }
+
+  redirect(`/review?uploads=${uploadIds.join(',')}`)
+}
+
+async function processStatement(
+  supabase: SupabaseServerClient,
+  userId: string,
+  file: File,
+  statementType: StatementType,
+): Promise<{ uploadId: string } | { error: string }> {
   if (file.size > 10 * 1024 * 1024) return { error: 'File exceeds 10 MB limit' }
 
-  const statementType = (formData.get('statement_type') ?? 'chequing') as StatementType
   const buffer = Buffer.from(await file.arrayBuffer())
   const fileType = getFileType(file.type, file.name)
 
   // 1. Store the original file in Supabase Storage
-  const storagePath = `${user.id}/${Date.now()}-${file.name}`
+  const storagePath = `${userId}/${Date.now()}-${file.name}`
   const { error: storageErr } = await supabase.storage
     .from('statements')
     .upload(storagePath, buffer, { contentType: file.type, upsert: false })
@@ -66,7 +93,7 @@ export async function uploadStatement(formData: FormData): Promise<{ error: stri
   const { data: upload, error: uploadErr } = await supabase
     .from('uploads')
     .insert({
-      user_id: user.id,
+      user_id: userId,
       filename: file.name,
       storage_path: storagePath,
       file_type: fileType,
@@ -128,11 +155,11 @@ export async function uploadStatement(formData: FormData): Promise<{ error: stri
     .filter((i) => i >= 0)
 
   const [{ data: rules }, { data: subcats }] = await Promise.all([
-    supabase.from('merchant_rules').select('id, pattern, subcategory_id').eq('user_id', user.id),
+    supabase.from('merchant_rules').select('id, pattern, subcategory_id').eq('user_id', userId),
     supabase
       .from('subcategories')
       .select('id, name, bucket_id, buckets(name)')
-      .eq('user_id', user.id)
+      .eq('user_id', userId)
       .eq('is_active', true),
   ])
 
@@ -191,7 +218,7 @@ export async function uploadStatement(formData: FormData): Promise<{ error: stri
 
   // Stage F: insert transactions
   const rows = parsed.map((t, i) => ({
-    user_id: user.id,
+    user_id: userId,
     upload_id: upload.id,
     transaction_date: t.date,
     description: t.description,
@@ -218,7 +245,7 @@ export async function uploadStatement(formData: FormData): Promise<{ error: stri
     .update({ status: 'parsed', transactions_count: rows.length })
     .eq('id', upload.id)
 
-  redirect(`/review?upload=${upload.id}`)
+  return { uploadId: upload.id as string }
 }
 
 // ---------- helpers ----------

@@ -2,7 +2,6 @@
 
 import { useActionState, useRef, useState } from 'react'
 import { Button } from '@/components/ui/button'
-import { Label } from '@/components/ui/label'
 import {
   Select,
   SelectContent,
@@ -22,6 +21,12 @@ const STATEMENT_TYPE_LABELS: Record<StatementType, string> = {
   savings: 'Dedicated savings (PiggyVest, HISA, etc.)',
 }
 
+type PendingFile = { file: File; statementType: StatementType }
+
+function fileKey(file: File): string {
+  return `${file.name}-${file.size}-${file.lastModified}`
+}
+
 export function UploadForm() {
   // uploadStatement redirects on success so we only ever see error states
   const [state, formAction, pending] = useActionState(
@@ -33,24 +38,44 @@ export function UploadForm() {
   )
   const inputRef = useRef<HTMLInputElement>(null)
   const [dragOver, setDragOver] = useState(false)
-  const [selectedFile, setSelectedFile] = useState<File | null>(null)
-  const [statementType, setStatementType] = useState<StatementType>('chequing')
+  const [files, setFiles] = useState<PendingFile[]>([])
+
+  const addFiles = (incoming: FileList | File[]) => {
+    setFiles((prev) => {
+      const existingKeys = new Set(prev.map((p) => fileKey(p.file)))
+      const additions = Array.from(incoming)
+        .filter((f) => !existingKeys.has(fileKey(f)))
+        .map((f) => ({ file: f, statementType: guessStatementType(f.name) }))
+      return [...prev, ...additions]
+    })
+  }
+
+  const removeFile = (key: string) => {
+    setFiles((prev) => prev.filter((p) => fileKey(p.file) !== key))
+  }
+
+  const updateStatementType = (key: string, statementType: StatementType) => {
+    setFiles((prev) => prev.map((p) => (fileKey(p.file) === key ? { ...p, statementType } : p)))
+  }
 
   const handleDrop = (e: React.DragEvent) => {
     e.preventDefault()
     setDragOver(false)
-    const file = e.dataTransfer.files[0]
-    if (file && inputRef.current) {
-      const dt = new DataTransfer()
-      dt.items.add(file)
-      inputRef.current.files = dt.files
-      setSelectedFile(file)
-      setStatementType(guessStatementType(file.name))
+    addFiles(e.dataTransfer.files)
+  }
+
+  const handleSubmit = (e: React.FormEvent<HTMLFormElement>) => {
+    e.preventDefault()
+    const formData = new FormData()
+    for (const { file, statementType } of files) {
+      formData.append('file', file)
+      formData.append('statement_type', statementType)
     }
+    formAction(formData)
   }
 
   return (
-    <form action={formAction} className="space-y-4 max-w-lg">
+    <form onSubmit={handleSubmit} className="space-y-4 max-w-lg">
       {/* Drop zone */}
       <div
         onDragOver={(e) => { e.preventDefault(); setDragOver(true) }}
@@ -64,12 +89,12 @@ export function UploadForm() {
           ref={inputRef}
           type="file"
           name="file"
+          multiple
           accept=".pdf,.csv,.xlsx,.xls"
           className="sr-only"
           onChange={(e) => {
-            const file = e.target.files?.[0] ?? null
-            setSelectedFile(file)
-            if (file) setStatementType(guessStatementType(file.name))
+            if (e.target.files) addFiles(e.target.files)
+            e.target.value = ''
           }}
         />
         <svg
@@ -83,47 +108,70 @@ export function UploadForm() {
           <path strokeLinecap="round" strokeLinejoin="round" d="M3 16.5v2.25A2.25 2.25 0 005.25 21h13.5A2.25 2.25 0 0021 18.75V16.5m-13.5-9L12 3m0 0l4.5 4.5M12 3v13.5" />
         </svg>
         <div className="text-center">
-          {selectedFile ? (
-            <p className="text-sm font-medium">{selectedFile.name}</p>
+          {files.length > 0 ? (
+            <p className="text-sm font-medium">{files.length} file{files.length > 1 ? 's' : ''} selected</p>
           ) : (
             <>
-              <p className="text-sm font-medium">Drop your statement here</p>
-              <p className="text-xs text-muted-foreground mt-1">PDF, CSV, or Excel · max 10 MB</p>
+              <p className="text-sm font-medium">Drop your statements here</p>
+              <p className="text-xs text-muted-foreground mt-1">PDF, CSV, or Excel · max 10 MB each · drop several at once</p>
             </>
           )}
         </div>
       </div>
 
-      {/* Statement type */}
-      <div className="space-y-2">
-        <Label htmlFor="statement-type">Statement type</Label>
-        <Select
-          name="statement_type"
-          value={statementType}
-          onValueChange={(value) => setStatementType(value as StatementType)}
-        >
-          <SelectTrigger id="statement-type" className="w-full">
-            <SelectValue>{(value: string) => STATEMENT_TYPE_LABELS[value as StatementType]}</SelectValue>
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value="chequing">Chequing / Savings account</SelectItem>
-            <SelectItem value="credit_card">Credit card</SelectItem>
-            <SelectItem value="investment">Investment account</SelectItem>
-            <SelectItem value="savings">Dedicated savings (PiggyVest, HISA, etc.)</SelectItem>
-          </SelectContent>
-        </Select>
+      {/* Selected files */}
+      {files.length > 0 && (
+        <div className="space-y-2">
+          {files.map(({ file, statementType }) => {
+            const key = fileKey(file)
+            return (
+              <div key={key} className="flex items-center gap-2 rounded-md border px-3 py-2">
+                <span className="flex-1 truncate text-sm" title={file.name}>{file.name}</span>
+                <Select
+                  value={statementType}
+                  onValueChange={(value) => updateStatementType(key, value as StatementType)}
+                >
+                  <SelectTrigger className="w-[190px] h-8 text-xs">
+                    <SelectValue>{() => STATEMENT_TYPE_LABELS[statementType]}</SelectValue>
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="chequing">Chequing / Savings account</SelectItem>
+                    <SelectItem value="credit_card">Credit card</SelectItem>
+                    <SelectItem value="investment">Investment account</SelectItem>
+                    <SelectItem value="savings">Dedicated savings (PiggyVest, HISA, etc.)</SelectItem>
+                  </SelectContent>
+                </Select>
+                <button
+                  type="button"
+                  onClick={() => removeFile(key)}
+                  className="text-muted-foreground hover:text-destructive transition-colors"
+                >
+                  ✕
+                </button>
+              </div>
+            )
+          })}
+        </div>
+      )}
+
+      {files.length > 1 && (
         <p className="text-xs text-muted-foreground">
-          Matters for how credits are interpreted. On a credit card, a credit is a payment, not income.
+          Uploading these together lets Money Compass suggest matching transfers between your own accounts.
         </p>
-      </div>
+      )}
 
       {state?.error && (
         <p className="text-sm text-destructive">{state.error}</p>
       )}
 
-      <Button type="submit" disabled={pending || !selectedFile} className="w-full">
-        {pending ? 'Parsing with Claude…' : 'Upload & Parse'}
+      <Button type="submit" disabled={pending || files.length === 0} className="w-full">
+        {pending
+          ? 'Parsing with Claude…'
+          : files.length > 1
+            ? `Upload & Parse ${files.length} statements`
+            : 'Upload & Parse'}
       </Button>
     </form>
   )
 }
+

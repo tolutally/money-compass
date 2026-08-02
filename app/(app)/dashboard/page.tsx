@@ -9,7 +9,7 @@ import {
   formatMonthShort,
 } from '@/lib/utils/date'
 import { formatCAD } from '@/lib/utils/currency'
-import { isCardPayment, isDebtSubcategory } from '@/lib/finance/debt'
+import { isCardPayment } from '@/lib/finance/debt'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { SpendingBarChart, type MonthlyBucketRow } from '@/components/charts/spending-bar-chart'
 import { SaveRateChart, type SaveRateRow } from '@/components/charts/save-rate-chart'
@@ -39,7 +39,7 @@ export default async function DashboardPage({
   const rangeEnd = monthEnd(months[months.length - 1])
   const thisMonth = currentMonth()
 
-  const [{ data: settings }, { data: transactions }, { data: transfers }, { data: subcategories }] =
+  const [{ data: settings }, { data: transactions }, { data: transfers }, { data: subcategories }, { data: incomeTxns }] =
     await Promise.all([
       supabase
         .from('budget_settings')
@@ -66,9 +66,16 @@ export default async function DashboardPage({
         .gt('amount', 0),
       supabase
         .from('subcategories')
-        .select('id, name, bucket_id')
+        .select('id, name, bucket_id, is_debt_payment')
         .eq('user_id', user.id)
         .eq('is_active', true),
+      supabase
+        .from('transactions')
+        .select('transaction_date, amount, income_type')
+        .eq('user_id', user.id)
+        .gte('transaction_date', rangeStart)
+        .lte('transaction_date', rangeEnd)
+        .eq('triage_type', 'income'),
     ])
 
   // Build subcategory → bucket / name maps
@@ -76,10 +83,11 @@ export default async function DashboardPage({
   const debtSubcatIds = new Set<string>()
   for (const s of subcategories ?? []) {
     subcatToBucket.set(s.id, s.bucket_id)
-    if (isDebtSubcategory(s.name)) debtSubcatIds.add(s.id)
+    if (s.is_debt_payment) debtSubcatIds.add(s.id)
   }
 
-  // Aggregate: month → bucket_id → total
+  // Aggregate: month → bucket_id → total (debt-service subcategories excluded — they're
+  // tracked separately below so they aren't double-counted as regular Fixed Costs spend)
   const byMonth = new Map<string, Map<number, number>>()
   for (const m of months) {
     byMonth.set(m, new Map([[1, 0], [2, 0], [3, 0], [4, 0]]))
@@ -87,6 +95,7 @@ export default async function DashboardPage({
   for (const t of transactions ?? []) {
     const m = t.transaction_date.slice(0, 7) // YYYY-MM
     if (!byMonth.has(m)) continue
+    if (t.subcategory_id && debtSubcatIds.has(t.subcategory_id)) continue
     const bucketId = t.subcategory_id ? (subcatToBucket.get(t.subcategory_id) ?? 0) : 0
     if (bucketId < 1 || bucketId > 4) continue
     byMonth.get(m)!.set(bucketId, (byMonth.get(m)!.get(bucketId) ?? 0) + Number(t.amount))
@@ -106,6 +115,20 @@ export default async function DashboardPage({
     if (!debtByMonth.has(m)) continue
     if (!t.subcategory_id || !debtSubcatIds.has(t.subcategory_id)) continue
     debtByMonth.set(m, (debtByMonth.get(m) ?? 0) + Number(t.amount))
+  }
+
+  // Income (reporting lens — "unusual inflow" tagged rows are kept out of the real total)
+  const incomeByMonth = new Map<string, number>(months.map((m) => [m, 0]))
+  const unusualIncomeByMonth = new Map<string, number>(months.map((m) => [m, 0]))
+  for (const t of incomeTxns ?? []) {
+    const m = t.transaction_date.slice(0, 7)
+    if (!incomeByMonth.has(m)) continue
+    const amt = Math.abs(Number(t.amount))
+    if (t.income_type === 'unusual_inflow') {
+      unusualIncomeByMonth.set(m, (unusualIncomeByMonth.get(m) ?? 0) + amt)
+    } else {
+      incomeByMonth.set(m, (incomeByMonth.get(m) ?? 0) + amt)
+    }
   }
 
   // Headline month: the most recent month that actually has data (fallback to current).
@@ -161,11 +184,15 @@ export default async function DashboardPage({
   const agg = new Map<number, number>([[1, 0], [2, 0], [3, 0], [4, 0]])
   let cmCardPmts = 0
   let cmDebtPmts = 0
+  let cmActualIncome = 0
+  let cmUnusualIncome = 0
   for (const m of selectedMonths) {
     const bm = byMonth.get(m)
     if (bm) for (const b of [1, 2, 3, 4]) agg.set(b, (agg.get(b) ?? 0) + (bm.get(b) ?? 0))
     cmCardPmts += cardByMonth.get(m) ?? 0
     cmDebtPmts += debtByMonth.get(m) ?? 0
+    cmActualIncome += incomeByMonth.get(m) ?? 0
+    cmUnusualIncome += unusualIncomeByMonth.get(m) ?? 0
   }
   const cmFixed = agg.get(1) ?? 0
   const cmInvested = (agg.get(2) ?? 0) + (agg.get(3) ?? 0)
@@ -223,6 +250,17 @@ export default async function DashboardPage({
       return { month: m, label: formatMonthLabel(m), card, debt, total: card + debt }
     })
   const hasDebtData = debtRows.some((r) => r.total > 0)
+
+  // Income rollup rows (newest first) — "unusual" inflows are shown but kept out of the total
+  const incomeRows = months
+    .slice()
+    .reverse()
+    .map((m) => {
+      const actual = incomeByMonth.get(m) ?? 0
+      const unusual = unusualIncomeByMonth.get(m) ?? 0
+      return { month: m, label: formatMonthLabel(m), actual, unusual, total: actual + unusual }
+    })
+  const hasIncomeData = incomeRows.some((r) => r.total > 0)
 
   return (
     <div className="space-y-8">
@@ -382,6 +420,58 @@ export default async function DashboardPage({
           ) : (
             <p className="text-sm text-muted-foreground">
               No card or debt payments detected yet.
+            </p>
+          )}
+        </CardContent>
+      </Card>
+
+      {/* Income */}
+      <Card>
+        <CardHeader className="pb-2">
+          <CardTitle className="text-sm font-medium">Income</CardTitle>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+            <DebtStat label="Income" value={formatCAD(cmActualIncome)} hint={periodHint} emphasis />
+            <DebtStat label="Unusual inflows (excluded)" value={formatCAD(cmUnusualIncome)} hint={periodHint} />
+            <DebtStat label="Total inflow" value={formatCAD(cmActualIncome + cmUnusualIncome)} hint={periodHint} />
+          </div>
+          <p className="text-xs text-muted-foreground">
+            Tag a deposit &quot;Unusual inflow&quot; on the review screen (e.g. moving existing
+            holdings, not new earnings) to keep it out of the Income total above.
+          </p>
+          {hasIncomeData ? (
+            <div className="overflow-x-auto rounded-md border">
+              <table className="w-full text-sm">
+                <thead>
+                  <tr className="border-b bg-muted/40">
+                    <th className="px-4 py-2 text-left font-medium">Month</th>
+                    <th className="px-4 py-2 text-right font-medium">Income</th>
+                    <th className="px-4 py-2 text-right font-medium">Unusual (excluded)</th>
+                    <th className="px-4 py-2 text-right font-medium">Total</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {incomeRows.map((row, i) => {
+                    const isCurrentMonth = selectedSet.has(row.month)
+                    return (
+                      <tr
+                        key={row.month}
+                        className={`${i < incomeRows.length - 1 ? 'border-b' : ''} ${isCurrentMonth ? 'font-medium bg-muted/20' : ''}`}
+                      >
+                        <td className="px-4 py-2">{row.label}</td>
+                        <td className="px-4 py-2 text-right tabular-nums">{formatCAD(row.actual)}</td>
+                        <td className="px-4 py-2 text-right tabular-nums text-muted-foreground">{formatCAD(row.unusual)}</td>
+                        <td className="px-4 py-2 text-right tabular-nums">{row.total > 0 ? formatCAD(row.total) : '—'}</td>
+                      </tr>
+                    )
+                  })}
+                </tbody>
+              </table>
+            </div>
+          ) : (
+            <p className="text-sm text-muted-foreground">
+              No income transactions detected yet.
             </p>
           )}
         </CardContent>

@@ -62,7 +62,26 @@ export async function updateCategory(
     .eq('user_id', user.id)
 }
 
-export async function bulkApprove(uploadId: string): Promise<{ approved: number }> {
+export async function updateIncomeType(
+  transactionId: string,
+  incomeType: string | null,
+): Promise<void> {
+  const supabase = await createClient()
+  const {
+    data: { user },
+  } = await supabase.auth.getUser()
+  if (!user) throw new Error('Not authenticated')
+
+  await supabase
+    .from('transactions')
+    .update({ income_type: incomeType })
+    .eq('id', transactionId)
+    .eq('user_id', user.id)
+
+  revalidatePath('/review')
+}
+
+export async function bulkApprove(uploadIds: string[]): Promise<{ approved: number }> {
   const supabase = await createClient()
   const {
     data: { user },
@@ -72,7 +91,7 @@ export async function bulkApprove(uploadId: string): Promise<{ approved: number 
   const { data: transactions } = await supabase
     .from('transactions')
     .select('id, description, subcategory_id, category_confidence, category_source')
-    .eq('upload_id', uploadId)
+    .in('upload_id', uploadIds)
     .eq('user_id', user.id)
     .eq('is_reviewed', false)
     .eq('is_internal_transfer', false)
@@ -131,6 +150,22 @@ export async function markInternalTransfer(
       triage_type: value ? 'transfer' : 'expense',
     })
     .eq('id', transactionId)
+    .eq('user_id', user.id)
+
+  revalidatePath('/review')
+}
+
+export async function markTransferPair(idA: string, idB: string): Promise<void> {
+  const supabase = await createClient()
+  const {
+    data: { user },
+  } = await supabase.auth.getUser()
+  if (!user) throw new Error('Not authenticated')
+
+  await supabase
+    .from('transactions')
+    .update({ is_internal_transfer: true, triage_type: 'transfer' })
+    .in('id', [idA, idB])
     .eq('user_id', user.id)
 
   revalidatePath('/review')

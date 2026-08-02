@@ -64,6 +64,7 @@ create table subcategories (
   sort_order smallint default 0,
   is_active boolean default true,
   is_misc_buffer boolean default false,
+  is_debt_payment boolean not null default false,       -- excluded from Fixed Costs spend, tracked in Debt & Card Payments
   created_at timestamptz default now(),
   unique (user_id, name)
 );
@@ -115,6 +116,7 @@ create table transactions (
   is_internal_transfer boolean default false,
   is_reviewed boolean default false,
   notes text,
+  income_type text check (income_type in ('salary', 'unusual_inflow', 'gift', 'reimbursement', 'other')),
   created_at timestamptz default now()
 );
 

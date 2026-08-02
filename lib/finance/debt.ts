@@ -18,11 +18,3 @@ export function isCardPayment(description: string): boolean {
   if (/PAYMENT[\s-]*THANK YOU/.test(d)) return true
   return CARD_KEYWORD.test(d) && PAYMENT_KEYWORD.test(d)
 }
-
-/**
- * True when a subcategory name represents debt service (loans, installments,
- * credit-card minimums, extra debt payoff).
- */
-export function isDebtSubcategory(name: string): boolean {
-  return /\b(loan|installment|debt|credit card)\b/i.test(name)
-}
